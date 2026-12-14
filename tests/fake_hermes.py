@@ -6,7 +6,10 @@ Shapes and status codes follow hermes-agent ``plugins/kanban/dashboard/plugin_ap
 - ``GET /tasks/{id}`` -> ``{"task", "comments", "events", ...}``; 404 ``{"detail": "task X not found"}``
 - ``POST /tasks`` -> ``{"task": {...}}`` (+ optional ``warning``)
 - ``POST /tasks/{id}/comments`` -> ``{"ok": true}``; 400 on blank body
-- ``PATCH /tasks/{id}`` status=ready from blocked/scheduled -> unblock (todo while a parent is open)
+- ``PATCH /tasks/{id}`` status=ready from blocked/scheduled -> unblock (todo while a parent is open);
+  from review -> reopen; done/review/blocked/scheduled/archived/todo/triage set directly
+- ``DELETE /tasks/{id}``, attachments (multipart upload, raw download), and every other route:
+  recorded, answered with a canned ``{"ok": true, ...}`` echo of what was sent
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ class FakeHermes:
         self.requests: list[httpx.Request] = []
         self.create_warning: Optional[str] = None
         self.force_status: Optional[tuple[int, str]] = None
+        self.attachments: dict[int, dict[str, Any]] = {}
         self._n = 0
 
     # --- seeding ----------------------------------------------------------
@@ -71,14 +75,15 @@ class FakeHermes:
         if not path.startswith(base):
             return httpx.Response(404, json={"detail": "Not Found"})
         parts = [p for p in path[len(base):].split("/") if p]
-        body = json.loads(request.content) if request.content else None
+        ctype = request.headers.get("content-type", "")
+        body = json.loads(request.content) if request.content and "json" in ctype else None
         m = request.method
 
         if m == "GET" and parts == ["board"]:
             return self._board(request)
         if m == "POST" and parts == ["tasks"]:
             return self._create(body)
-        if len(parts) >= 2 and parts[0] == "tasks":
+        if parts[:1] == ["tasks"] and len(parts) >= 2 and parts[1] != "bulk":
             tid = parts[1]
             if tid not in self.tasks:
                 return httpx.Response(404, json={"detail": f"task {tid} not found"})
@@ -86,6 +91,9 @@ class FakeHermes:
                 return self._show(tid)
             if m == "PATCH" and len(parts) == 2:
                 return self._patch(tid, body)
+            if m == "DELETE" and len(parts) == 2:
+                del self.tasks[tid]
+                return httpx.Response(200, json={"deleted": True, "task_id": tid})
             if m == "POST" and parts[2:] == ["comments"]:
                 if not (body.get("body") or "").strip():
                     return httpx.Response(400, json={"detail": "body is required"})
@@ -93,7 +101,44 @@ class FakeHermes:
                                            "author": body.get("author") or "host", "body": body["body"],
                                            "created_at": 2})
                 return httpx.Response(200, json={"ok": True})
-        return httpx.Response(405, json={"detail": "Method Not Allowed"})
+            if m == "POST" and parts[2:] == ["attachments"]:
+                return self._upload(tid, request)
+        if parts[:1] == ["attachments"] and len(parts) == 2 and m == "GET":
+            att = self.attachments.get(int(parts[1]))
+            if att is None:
+                return httpx.Response(404, json={"detail": "attachment not found"})
+            return httpx.Response(200, content=att["content"], headers={
+                "content-type": att["content_type"],
+                "content-disposition": f'attachment; filename="{att["filename"]}"'})
+        # Everything else: echo what the tool sent so tests can assert on the request shape.
+        return httpx.Response(200, json={"ok": True, "echo": {
+            "method": m, "path": "/" + "/".join(parts), "params": dict(request.url.params), "json": body}})
+
+    def _upload(self, tid: str, request: httpx.Request) -> httpx.Response:
+        raw = request.content
+        ctype = request.headers["content-type"]
+        boundary = ctype.split("boundary=")[1].encode()
+        fields: dict[str, Any] = {}
+        for part in raw.split(b"--" + boundary):
+            if b"\r\n\r\n" not in part:
+                continue
+            head, _, data = part.partition(b"\r\n\r\n")
+            data = data[:-2] if data.endswith(b"\r\n") else data
+            head_s = head.decode()
+            name = head_s.split('name="')[1].split('"')[0]
+            if 'filename="' in head_s:
+                ptype = next((ln.split(":", 1)[1].strip() for ln in head_s.split("\r\n")
+                              if ln.lower().startswith("content-type")), "application/octet-stream")
+                fields["file"] = {"filename": head_s.split('filename="')[1].split('"')[0],
+                                  "content": data, "content_type": ptype}
+            else:
+                fields[name] = data.decode()
+        aid = len(self.attachments) + 1
+        f = fields["file"]
+        self.attachments[aid] = {**f, "task_id": tid, "uploaded_by": fields.get("uploaded_by")}
+        return httpx.Response(200, json={"attachment": {
+            "id": aid, "task_id": tid, "filename": f["filename"], "content_type": f["content_type"],
+            "size": len(f["content"]), "uploaded_by": fields.get("uploaded_by")}})
 
     def _board(self, request: httpx.Request) -> httpx.Response:
         tenant = request.url.params.get("tenant")
@@ -138,9 +183,22 @@ class FakeHermes:
                 task["status"] = "todo" if tid in self.open_parents else "ready"
                 self.events[tid].append({"id": 99, "task_id": tid, "kind": "unblocked", "payload": None,
                                          "created_at": 3, "run_id": None})
+            elif task["status"] == "review":
+                task["status"] = "todo" if tid in self.open_parents else "ready"  # reopen_review_task
             else:
-                # Real Hermes would reopen a review / reclaim a running worker here.
-                task["status"] = "ready"
+                if tid in self.open_parents:
+                    return httpx.Response(409, json={"detail": "Cannot move to 'ready': blocked by parent(s)"})
+                task["status"] = "ready"  # real Hermes would also reclaim a running worker here
+        elif s == "done" and tid in self.open_parents:
+            return httpx.Response(409, json={"detail": f"cannot move {tid} to 'done': unsatisfied parent"})
+        elif s == "blocked" and task["status"] not in ("running", "ready"):
+            return httpx.Response(409, json={"detail": "status transition to 'blocked' not valid"})
         elif s is not None:
             task["status"] = s
+        for k in ("title", "body", "priority", "result", "block_reason"):
+            if body.get(k) is not None:
+                task[k] = body[k]
+        if s == "review" and body.get("assignee"):
+            task["assignee"] = body["assignee"]
+        task["_last_patch"] = body
         return httpx.Response(200, json={"task": task})

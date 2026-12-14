@@ -1,29 +1,180 @@
 # hermes-kanban-mcp
 
-An MCP server that gives agents a **limited** view of a self-hosted
-[Hermes Agent](https://github.com/NousResearch/hermes-agent) Kanban board, through the
-dashboard's HTTP API (`/api/plugins/kanban/*`).
+An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
-| MCP tool         | Hermes endpoint                                   | Notes |
-| ---------------- | ------------------------------------------------- | ----- |
-| `kanban_list`    | `GET /board`                                      | Flattens the board into compact rows. Filters: `status`, `assignee`, `tenant`, `include_archived`, `limit` (default 50, max 200). |
-| `kanban_show`    | `GET /tasks/{id}`                                 | Full task, comments, runs and links. Drops heartbeat events and keeps only the last 50 events. |
-| `kanban_create`  | `POST /tasks` with `triage: true`                 | **Always lands in Triage.** No assignee, workspace or model overrides. |
-| `kanban_comment` | `POST /tasks/{id}/comments`                       | `author` defaults to `HERMES_KANBAN_MCP_AUTHOR`. |
-| `kanban_unblock` | `GET /tasks/{id}` then `PATCH /tasks/{id}` with `{"status":"ready"}` | Refuses unless the task is `blocked` or `scheduled` (see below). |
+It wraps every **agent-facing** route of Hermes' Kanban plugin API in 47 tools, enough for
+creating, working and debugging tickets. `tests/test_coverage.py` checks this against Hermes
+v0.23.6. A few routes are left out on purpose:
 
-Not exposed: complete, review verdicts, assign/reassign, archive, delete, dispatch, links, and
-boards.
+- **Admin writes:** creating, updating, deleting, switching, exporting and importing boards;
+  editing or auto-generating profile descriptions; changing orchestration settings. These are
+  Hermes administration, not agent work, and some do a lot of damage, such as hard-deleting a
+  whole board or rewriting `config.yaml`. Use the dashboard or the `hermes` CLI for them. Their
+  read-only counterparts (`kanban_list_boards`, `kanban_list_profiles`,
+  `kanban_get_orchestration`) are included for debugging.
+- **The `/events` WebSocket:** MCP tools are request/response, and `kanban_show` already
+  returns a task's events.
 
-**Why unblock checks first.** Hermes has no dedicated unblock route. The dashboard unblocks by
-setting `status=ready`, and the same PATCH does something different depending on the task's
-current status:
+The full list with reasons is `EXCLUDED_ROUTES` in `server.py`.
 
-- from `review`, it *reopens the review*, which is a verdict;
-- from `running`, it reclaims the run and kills the worker.
+## Choosing which tools are on
 
-So `kanban_unblock` reads the task first and only sends the PATCH for `blocked` or `scheduled`.
+Agents get only the tools you enable. Each tool is one capability: status changes are split one
+per verb (complete, request review, reopen review, block, schedule, move, reopen, archive), with no
+generic "set status" tool. So you can, for example, allow filing and commenting but never
+completion. There are three places to switch tools off:
+
+1. **MCPHub:** toggle tools on the server's Tools list, or pick them per group. Every tool
+   carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), so MCPHub's
+   group filters for read-only or destructive tools work.
+2. **Claude / the agent's own MCP config:** allow or deny individual tool names.
+3. **This server:** `HERMES_KANBAN_TOOLS` (allowlist) and `HERMES_KANBAN_EXCLUDE_TOOLS`
+   (denylist). Both are comma-separated and take tool names, globs, or a preset:
+   - `@core`: the original five (list, show, create-to-triage, comment, unblock);
+   - `@readonly`: every tool that changes nothing;
+   - `@all`.
+
+   A tool removed here doesn't exist for any client, so it's the strongest of the three. For
+   example, `HERMES_KANBAN_TOOLS=@core` restores the v0.1.0 behavior exactly, and
+   `HERMES_KANBAN_EXCLUDE_TOOLS=kanban_delete*,kanban_bulk_update,kanban_terminate_run`
+   keeps everything except those.
+
+`kanban_bulk_update` can set any status on many tasks at once, which gets around per-verb
+toggles. Only enable it for agents you'd also trust with `kanban_complete` and `kanban_archive`.
+
+## Tools
+
+"Kind" is the tool's MCP annotation. **destructive** tools decide outcomes, stop workers, or
+delete things. LLM tools call Hermes' auxiliary model and take a while (see `HERMES_LLM_TIMEOUT`).
+
+#### Core (the v0.1 set, `@core`)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_list` | `GET /board` | read-only | List Kanban task summaries (id, title, status, assignee, priority, link/comment counts) so you can discover task ids. |
+| `kanban_show` | `GET /tasks/{task_id}` | read-only | Read a task's full state: title, body, status, assignee, latest summary, comments, recent events, attachments, runs (attempts), parent/child links and child results. |
+| `kanban_create` | `POST /tasks` | write | File a new task into the Triage column. |
+| `kanban_comment` | `POST /tasks/{task_id}/comments` | write | Append a durable comment to a task's thread (questions, findings, rationale). |
+| `kanban_unblock` | `PATCH /tasks/{task_id}` | write | Unblock a blocked (or scheduled) task. |
+
+#### Create, edit, assign, delete
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_create_task` | `POST /tasks` | write | Create a task with every option Hermes supports (assignee, parents, workspace, model overrides, ...). |
+| `kanban_edit` | `PATCH /tasks/{task_id}` | write | Edit a task's content and settings (title, body, priority, model/reasoning overrides). |
+| `kanban_assign` | `POST /tasks/{task_id}/reassign` | write | Assign (or unassign) a task's profile. |
+| `kanban_delete` | `DELETE /tasks/{task_id}` | **destructive** | Permanently delete a task (no undo). |
+
+#### Status changes (one tool per verb)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_complete` | `PATCH /tasks/{task_id}` | **destructive** | Mark a task done (also how a review is approved). |
+| `kanban_request_review` | `PATCH /tasks/{task_id}` | write | Send a 'ready' task to the Review column (optionally to a specific reviewer profile). |
+| `kanban_reopen_review` | `PATCH /tasks/{task_id}` | **destructive** | Reject a review: send a task in 'review' back for more work (ready, or todo while a parent is open). |
+| `kanban_block` | `PATCH /tasks/{task_id}` | write | Block a 'ready' task (Hermes allows nothing else here). |
+| `kanban_schedule` | `PATCH /tasks/{task_id}` | write | Park a todo/ready/blocked task in 'scheduled' (waiting on time or an external event). |
+| `kanban_move` | `PATCH /tasks/{task_id}` | write | Move an open task between triage, todo and ready (e.g. |
+| `kanban_reopen` | `PATCH /tasks/{task_id}` | **destructive** | Reopen finished (done or archived) work. |
+| `kanban_archive` | `PATCH /tasks/{task_id}` | **destructive** | Archive a task (hidden from the board, kept in history). |
+| `kanban_bulk_update` | `POST /tasks/bulk` | **destructive** | Apply one change to many tasks; returns a per-id ok/error list. |
+
+#### Dependencies
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_link` | `POST /links` | write | Make child_id depend on parent_id. |
+| `kanban_unlink` | `DELETE /links` | **destructive** | Remove a dependency. |
+
+#### Workers, runs, dispatch
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_reclaim` | `POST /tasks/{task_id}/reclaim` | **destructive** | Stop a running task's worker now (SIGTERM, then SIGKILL) and return the task to the queue. |
+| `kanban_active_workers` | `GET /workers/active` | read-only | Every running worker: run id, task, profile, pid, heartbeat and claim expiry. |
+| `kanban_get_run` | `GET /runs/{run_id}` | read-only | Read one run (attempt) of a task: status, outcome, summary, timings. |
+| `kanban_inspect_run` | `GET /runs/{run_id}/inspect` | read-only | Live process stats for a run's worker (alive, cpu, memory, threads, command line). |
+| `kanban_terminate_run` | `POST /runs/{run_id}/terminate` | **destructive** | Kill an in-flight run's worker (same effect as kanban_reclaim on its task). |
+| `kanban_task_log` | `GET /tasks/{task_id}/log` | read-only | Worker stdout/stderr log for a task (the last `tail` bytes; default 20000). |
+| `kanban_dispatch` | `POST /dispatch` | write | Run one dispatcher pass now (instead of waiting for the ~60 s tick): spawns workers for ready, assigned tasks. |
+
+#### Board-level reads
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_stats` | `GET /stats` | read-only | Counts per status and per assignee, plus the age of the oldest ready task. |
+| `kanban_assignees` | `GET /assignees` | read-only | Profiles that tasks can be assigned to (configured profiles plus any in use on the board). |
+| `kanban_diagnostics` | `GET /diagnostics` | read-only | Tasks showing distress signals (stuck, crash loops, stale claims...), worst first. |
+| `kanban_workflow` | `GET /workflow` | read-only | The board workflow: columns in order and which manual moves are allowed. |
+| `kanban_config` | `GET /config` | read-only | Kanban dashboard preferences (default tenant, lane-by-profile, archived default, markdown). |
+| `kanban_model_options` | `GET /model-options` | read-only | Providers and models valid for model_override. |
+| `kanban_projects` | `GET /projects` | read-only | Projects a board can be scoped to (id, slug, name, primary path). |
+
+#### Auxiliary-LLM helpers (slow)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_specify` | `POST /tasks/{task_id}/specify` | write, LLM | Have Hermes' specifier model rewrite a triage task into a full spec (title + body). |
+| `kanban_decompose` | `POST /tasks/{task_id}/decompose` | write, LLM | Have Hermes' decomposer fan a triage task out into child tasks (returns child_ids). |
+| `kanban_estimate` | `POST /tasks/{task_id}/estimate`<br>`POST /estimate` | read-only, LLM | Rough effort estimate (tokens, S/M/L complexity, rationale) from Hermes' auxiliary model. |
+
+#### Attachments
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_list_attachments` | `GET /tasks/{task_id}/attachments` | read-only | List a task's attachments (id, filename, content type, size, uploader). |
+| `kanban_get_attachment` | `GET /attachments/{attachment_id}` | read-only | Download an attachment. |
+| `kanban_upload_attachment` | `POST /tasks/{task_id}/attachments` | write | Attach a file to a task (workers can read it). |
+| `kanban_delete_attachment` | `DELETE /attachments/{attachment_id}` | **destructive** | Delete an attachment (file and record). |
+
+#### Notifications
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_home_channels` | `GET /home-channels` | read-only | Messaging platforms with a configured home channel (Telegram, Discord, ...). |
+| `kanban_home_subscribe` | `POST /tasks/{task_id}/home-subscribe/{platform}` | write | Send a task's updates to a platform's home channel. |
+| `kanban_home_unsubscribe` | `DELETE /tasks/{task_id}/home-subscribe/{platform}` | write | Stop sending a task's updates to a platform's home channel. |
+
+#### Boards, profiles & orchestration (read-only)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_list_boards` | `GET /boards` | read-only | Every board with task counts, its project, and which one is current. |
+| `kanban_list_profiles` | `GET /profiles` | read-only | Installed Hermes profiles with their model, provider, description and skill count. |
+| `kanban_get_orchestration` | `GET /orchestration` | read-only | Orchestration settings: orchestrator profile, default assignee, auto-decompose, auto-promote-children (explicit and resolved values). |
+
+### Status guards
+
+Hermes has no dedicated unblock, reopen or move routes. The dashboard does all of them with
+`PATCH /tasks/{id}` and a target status, and that PATCH means different things depending on the
+task's *current* status:
+
+- `ready` from `blocked`/`scheduled` unblocks it;
+- `ready` from `review` reopens the review, which is a verdict;
+- `ready` from `running` reclaims the run and kills the worker.
+
+- moving a `done`/`archived` task back re-gates its dependents and stops their workers.
+
+Blocking, scheduling or requesting review on a `running` task also ends the live run.
+
+So the tools that use it read the task first and refuse the wrong starting status, without
+sending the PATCH. That keeps each tool's annotation honest: only tools marked **destructive**
+can stop a worker or reverse an outcome.
+
+- `kanban_unblock` accepts only `blocked`/`scheduled`.
+- `kanban_reopen_review` accepts only `review`.
+- `kanban_reopen` accepts only `done`/`archived`.
+- `kanban_move` refuses `running`, `review`, `done` and `archived`.
+- `kanban_block`, `kanban_schedule` and `kanban_request_review` refuse `running`. Use
+  `kanban_reclaim` (destructive) first; it returns the task to `ready`.
+
 A small race remains: the status could change between the read and the PATCH.
+
+`kanban_create` always files into Triage and has no assignee argument, so you can enable it
+without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
+lands in `ready` and can be picked up by a worker immediately.
 
 ## Configuration
 
@@ -32,8 +183,11 @@ A small race remains: the status could change between the read and the PATCH.
 | `HERMES_URL`        | `--hermes-url`  | *(required)*  | Hermes gateway Webapp base URL (gateway Webapp default 9120; standalone `hermes serve`/`hermes dashboard` default 9119 — use whichever one you run), e.g. `http://hermes.lan:9120`. A path prefix (from a reverse proxy) is kept. |
 | `HERMES_TOKEN`      | (env only)      | none          | Sent as `Authorization: Bearer …`. This is Hermes' `HERMES_DASHBOARD_SESSION_TOKEN`. |
 | `HERMES_BOARD`      | `--board`       | active board  | Default board slug. Each tool also accepts `board` to override it. |
-| `HERMES_KANBAN_MCP_AUTHOR` | `--author`      | `hermes-kanban-mcp`  | Default comment author. |
+| `HERMES_KANBAN_MCP_AUTHOR` | `--author`      | `hermes-kanban-mcp`  | Default author for comments, uploads, specify and decompose. |
 | `HERMES_TIMEOUT`    | `--timeout`     | `30`          | HTTP timeout in seconds. |
+| `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
+| `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
+| `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
 | `MCP_PORT`          | `--port`        | `8000`        | Port for the HTTP transports. The MCP endpoint path is `/mcp`. |
@@ -96,19 +250,42 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
 
-- **The exposed surface:** exactly 5 tools, and `kanban_create` has no `triage` or `assignee`
-  argument.
-- **Triage forcing.**
-- **List filters and limits.**
-- **Unblock guards:** one test per refused status, checking no PATCH is ever sent.
+- **The surface:** all 47 tools annotated, admin writes absent, outcome tools marked destructive, and
+  `kanban_create` still unable to assign or skip triage.
+- **Tool selection:** presets, globs, the denylist, and bad input.
+- **Request shapes:** for every tool, the method, path, query string and body it sends. That
+  includes sending `?board=` only on board-scoped routes and URL-encoding path segments.
+- **Status guards:** one test per refused status for unblock, reopen-review, reopen, move, block,
+  schedule and request-review, each checking that no PATCH is sent.
+- **Attachments:** text and binary round trips, size caps, and upload validation.
+- **Timeouts:** the LLM tools use `HERMES_LLM_TIMEOUT`.
 - **Error mapping:** 401, 404 and 409 responses and transport failures become MCP tool errors
   that carry Hermes' `detail`.
-- **Real transports:** the actual `hermes-kanban-mcp` entry point, run over stdio and streamable-http.
+- **Real transports:** the actual `hermes-kanban-mcp` entry point, run over stdio (with
+  `HERMES_KANBAN_TOOLS=@core`) and streamable-http.
 
-**Before going live**, run the live smoke test against your real instance. It creates one
-`[hermes-kanban-mcp live test] …` triage task, exercises every tool, then deletes the task. The test
-needs an explicit **scratch board** and never falls back to your active board. That way, if
-`auto_decompose` is on, the decomposer can't fan the test task out to your real profiles.
+**Route coverage.** `tests/test_coverage.py` scans the real router source for `@router.*`
+routes. It fails if a route has no tool and isn't listed in `EXCLUDED_ROUTES`, or if a tool
+points at a route upstream removed. New upstream routes therefore surface as a decision: wrap
+the route or exclude it. Run it after a Hermes upgrade:
+
+```sh
+HERMES_AGENT_SRC=/path/to/hermes-agent uv run pytest tests/test_coverage.py -v
+```
+
+**Before going live**, run the live tests against your real instance. They need an explicit
+**scratch board** and never fall back to your active board, so an `auto_decompose` decomposer
+can't fan test tasks out to your real profiles.
+
+- `test_live_roundtrip` covers the core tools.
+- `test_live_extended` covers the rest while keeping its tasks away from the dispatcher and the
+  auto-decomposer:
+  - it creates no triage tasks;
+  - its gate task is scheduled the moment it's created;
+  - every other task depends on that gate, so it stays in `todo`;
+  - nothing is assigned.
+
+Every task they create is deleted at the end.
 
 ```sh
 hermes kanban boards create mcp-scratch --name "MCP scratch"
@@ -142,7 +319,7 @@ Python and git. Pick one of the three options below.
 
 `uvx` can install from any git URL, so nothing goes to PyPI. This repo is public at
 <https://github.com/ljohnson20/hermes-kanban-mcp>, so MCPHub needs no credentials to fetch it.
-Always pin a tag (`@v0.1.0`), not `main`: MCPHub runs whatever the ref points to, with your
+Always pin a tag (`@v0.2.0`), not `main`: MCPHub runs whatever the ref points to, with your
 Hermes token in its environment. (A private fork also works, but then MCPHub needs a GitHub
 token in the URL.)
 
@@ -153,7 +330,7 @@ Add this to `mcp_settings.json`, or add it in the MCPHub UI as a stdio server:
   "mcpServers": {
     "hermes-kanban": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/ljohnson20/hermes-kanban-mcp@v0.1.0", "hermes-kanban-mcp"],
+      "args": ["--from", "git+https://github.com/ljohnson20/hermes-kanban-mcp@v0.2.0", "hermes-kanban-mcp"],
       "env": {
         "HERMES_URL": "http://hermes.lan:9120",
         "HERMES_TOKEN": "${HERMES_TOKEN}",
@@ -166,6 +343,18 @@ Add this to `mcp_settings.json`, or add it in the MCPHub UI as a stdio server:
 
 `${HERMES_TOKEN}` is expanded from MCPHub's own environment, so set it on the MCPHub
 container or pod (e.g. from a k8s Secret) instead of writing it into the JSON.
+
+If you enable the LLM tools (`kanban_specify`, `kanban_decompose`, `kanban_estimate`), raise the server's **Timeout** in MCPHub (Runtime & Advanced;
+default 60000 ms) to at least `HERMES_LLM_TIMEOUT` (180 s), e.g. `200000`. Otherwise MCPHub
+gives up before Hermes answers. To limit tools at the source, add `HERMES_KANBAN_TOOLS` or
+`HERMES_KANBAN_EXCLUDE_TOOLS` to the same `env` block.
+
+**Upgrading:** change the tag in the `--from` argument (e.g. `@v0.1.0` → `@v0.2.0`) and save;
+MCPHub restarts the server with the new version. **v0.2.0 adds 42 tools** (complete, delete,
+reclaim, terminate, bulk update, ...). Every agent with a key for this server gets
+them unless you restrict them in the same edit. Either add
+`HERMES_KANBAN_TOOLS=@core` (plus whatever you want to add), or toggle the tools off in MCPHub
+before agents reconnect.
 
 For a **private** repo, the MCPHub container needs git credentials. Use
 `git+https://<token>@github.com/...` with a read-only fine-grained PAT, or `git+ssh://` with a
@@ -215,7 +404,7 @@ doesn't need git credentials or a uv cache, and a crash in this server can't aff
 process.
 
 **Security note:** in streamable-http mode this server has no auth of its own. Anyone who can
-reach port 8000 can create, comment on and unblock tasks. Keep it on a ClusterIP Service (or a
+reach port 8000 can use every enabled tool, including destructive ones. Keep it on a ClusterIP Service (or a
 private Docker network), don't expose it through an ingress, and let agents connect through
 MCPHub, which enforces bearer auth on `/mcp`.
 

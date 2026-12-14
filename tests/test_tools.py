@@ -8,27 +8,48 @@ import pytest
 
 from tests.conftest import call
 
-EXPECTED_TOOLS = {"kanban_list", "kanban_show", "kanban_create", "kanban_comment", "kanban_unblock"}
+CORE = {"kanban_list", "kanban_show", "kanban_create", "kanban_comment", "kanban_unblock"}
 
 pytestmark = pytest.mark.anyio
 
 
 # --- surface ----------------------------------------------------------------
 
-async def test_exposes_exactly_the_five_tools(mcp_client):
-    names = {t.name for t in (await mcp_client.list_tools()).tools}
-    assert names == EXPECTED_TOOLS
-
-
-async def test_no_outcome_deciding_tools_or_args(mcp_client):
+async def test_core_tools_present_and_every_tool_annotated(mcp_client):
     tools = (await mcp_client.list_tools()).tools
-    banned = ("complete", "review", "approve", "reject", "verdict", "archive", "delete", "assign", "reopen")
+    names = {t.name for t in tools}
+    assert CORE <= names and len(names) == 47
     for t in tools:
-        assert not any(b in t.name for b in banned), t.name
-    create = next(t for t in tools if t.name == "kanban_create")
+        a = t.annotations
+        assert a is not None and a.read_only_hint is not None and a.destructive_hint is not None, t.name
+        assert a.open_world_hint is False
+        if a.read_only_hint:
+            assert a.destructive_hint is False, t.name
+
+
+async def test_kanban_create_still_cannot_assign_or_skip_triage(mcp_client):
+    create = next(t for t in (await mcp_client.list_tools()).tools if t.name == "kanban_create")
     props = set(create.input_schema["properties"])
     assert props == {"title", "body", "priority", "tenant", "idempotency_key", "board"}
-    assert "triage" not in props and "assignee" not in props
+
+
+async def test_admin_writes_are_not_exposed(mcp_client):
+    names = {t.name for t in (await mcp_client.list_tools()).tools}
+    for gone in ("kanban_create_board", "kanban_update_board", "kanban_delete_board", "kanban_switch_board",
+                 "kanban_export_board", "kanban_import_board", "kanban_set_profile_description",
+                 "kanban_auto_describe_profile", "kanban_set_orchestration"):
+        assert gone not in names
+    assert {"kanban_list_boards", "kanban_list_profiles", "kanban_get_orchestration"} <= names
+
+
+async def test_outcome_tools_are_marked_destructive(mcp_client):
+    by_name = {t.name: t for t in (await mcp_client.list_tools()).tools}
+    for name in ("kanban_complete", "kanban_reopen_review", "kanban_reopen", "kanban_archive", "kanban_delete",
+                 "kanban_bulk_update", "kanban_reclaim", "kanban_terminate_run",
+                 "kanban_delete_attachment", "kanban_unlink"):
+        assert by_name[name].annotations.destructive_hint is True, name
+    for name in ("kanban_list", "kanban_show", "kanban_stats", "kanban_task_log", "kanban_list_boards"):
+        assert by_name[name].annotations.read_only_hint is True, name
 
 
 # --- kanban_list ------------------------------------------------------------

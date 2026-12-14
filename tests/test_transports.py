@@ -53,7 +53,7 @@ def live_fake():
             self.end_headers()
             self.wfile.write(resp.content)
 
-        do_GET = do_POST = do_PATCH = do_DELETE = _go
+        do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _go
 
         def log_message(self, *a):
             pass
@@ -68,10 +68,11 @@ def live_fake():
 async def test_stdio_entrypoint(live_fake):
     url, fake = live_fake
     params = StdioServerParameters(command=ENTRY, args=[], env={
-        **os.environ, "HERMES_URL": url, "HERMES_TOKEN": "tok", "MCP_TRANSPORT": "stdio"})
+        **os.environ, "HERMES_URL": url, "HERMES_TOKEN": "tok", "MCP_TRANSPORT": "stdio",
+        "HERMES_KANBAN_TOOLS": "@core"})
     async with Client(params) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 5
+        assert names == {"kanban_list", "kanban_show", "kanban_create", "kanban_comment", "kanban_unblock"}
         err, out = await call(client, "kanban_unblock", {"task_id": "t_seed"})
         assert not err and out["status"] == "ready"
     assert fake.tasks["t_seed"]["status"] == "ready"
@@ -134,7 +135,8 @@ async def test_docker_image(live_fake):
         while time.time() < deadline:
             try:
                 async with Client(f"http://127.0.0.1:{port}/mcp") as client:
-                    assert len((await client.list_tools()).tools) == 5
+                    names = {t.name for t in (await client.list_tools()).tools}
+                    assert len(names) == 47 and "kanban_complete" in names
                     err, out = await call(client, "kanban_unblock", {"task_id": "t_seed"})
                     assert not err, out
                     assert out["status"] == "ready"
