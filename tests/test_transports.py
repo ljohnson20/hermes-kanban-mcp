@@ -136,7 +136,7 @@ async def test_docker_image(live_fake):
             try:
                 async with Client(f"http://127.0.0.1:{port}/mcp") as client:
                     names = {t.name for t in (await client.list_tools()).tools}
-                    assert len(names) == 47 and "kanban_complete" in names
+                    assert len(names) == 49 and "kanban_complete" in names
                     err, out = await call(client, "kanban_unblock", {"task_id": "t_seed"})
                     assert not err, out
                     assert out["status"] == "ready"
@@ -152,3 +152,49 @@ async def test_docker_image(live_fake):
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     assert fake.tasks["t_seed"]["status"] == "ready"
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+async def test_stdio_guide_resources_and_fallback(live_fake):
+    """Default tool set over stdio: guide resources and the callable fallback both work."""
+    url, fake = live_fake
+    params = StdioServerParameters(command=ENTRY, args=[], env={
+        **os.environ, "HERMES_URL": url, "HERMES_TOKEN": "tok", "MCP_TRANSPORT": "stdio"})
+    async with Client(params) as client:
+        uris = {r.uri for r in (await client.list_resources()).resources}
+        assert "kanban://guides/index" in uris
+        text = (await client.read_resource("kanban://guides/index")).contents[0].text
+        assert "workflow guides" in text
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert {"kanban_guide_list", "kanban_guide_get"} <= names
+        err, out = await call(client, "kanban_guide_get", {"topic": "task-creation"})
+        assert not err and out["content"].startswith("#")
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+async def test_streamable_http_guide_resources_and_fallback(live_fake):
+    url, fake = live_fake
+    port = _free_port()
+    proc = subprocess.Popen(
+        [ENTRY, "--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port)],
+        env={**os.environ, "HERMES_URL": url, "HERMES_TOKEN": "tok"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    pytest.fail(proc.stderr.read().decode())
+                time.sleep(0.1)
+        async with Client(f"http://127.0.0.1:{port}/mcp") as client:
+            uris = {r.uri for r in (await client.list_resources()).resources}
+            assert "kanban://guides/index" in uris
+            assert len(uris) == 6
+            err, out = await call(client, "kanban_guide_list")
+            assert not err and out["topics"]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
