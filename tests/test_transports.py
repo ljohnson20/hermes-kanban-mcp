@@ -167,7 +167,7 @@ async def test_stdio_guide_resources_and_fallback(live_fake):
         assert "workflow guides" in text
         names = {t.name for t in (await client.list_tools()).tools}
         assert {"kanban_guide_list", "kanban_guide_get"} <= names
-        err, out = await call(client, "kanban_guide_get", {"topic": "notifications"})
+        err, out = await call(client, "kanban_guide_get", {"topic": "task-creation"})
         assert not err and out["content"].startswith("#")
 
 
@@ -192,7 +192,7 @@ async def test_streamable_http_guide_resources_and_fallback(live_fake):
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
             uris = {r.uri for r in (await client.list_resources()).resources}
             assert "kanban://guides/index" in uris
-            assert len(uris) == 7
+            assert len(uris) == 6
             err, out = await call(client, "kanban_guide_list")
             assert not err and out["topics"]
     finally:

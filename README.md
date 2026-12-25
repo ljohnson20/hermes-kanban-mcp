@@ -185,9 +185,9 @@ lands in `ready` and can be picked up by a worker immediately.
 
 ## Workflow guides (bundled skills)
 
-The server ships six concise, platform-neutral workflow guides (task creation,
-dependency-aware delegation, reviews/handoffs, diagnostics, safe state changes, notification
-behavior) inside the package (`src/hermes_kanban_mcp/skills/`). They are exposed two ways, so
+The server ships five concise, platform-neutral workflow guides (task creation,
+dependency-aware delegation, reviews/handoffs, diagnostics, safe state changes)
+inside the package (`src/hermes_kanban_mcp/skills/`). They are exposed two ways, so
 clients without MCP resources support are not left out:
 
 - **MCP resources** — `resources/list` shows a versioned index (`kanban://guides/index`) plus
