@@ -52,8 +52,8 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 
 | Tool | Hermes route | Kind | What it does |
 | --- | --- | --- | --- |
-| `kanban_list` | `GET /board` | read-only | List Kanban task summaries (id, title, status, assignee, priority, link/comment counts) so you can discover task ids. |
-| `kanban_show` | `GET /tasks/{task_id}` | read-only | Read a task's full state: title, body, status, assignee, latest summary, comments, recent events, attachments, runs (attempts), parent/child links and child results. |
+| `kanban_list` | `GET /board` | read-only | List Kanban task summaries (id, title, status, assignee, priority, link/comment counts) so you can discover task ids. Client-side `skip`/`search` (title substring) page and filter large boards. |
+| `kanban_show` | `GET /tasks/{task_id}` | read-only | Read a task's state: title, body, status, assignee, latest summary, comments, recent events, attachments, runs, links and child results. Bulky sections are compact by default (50 items each, `<section>_truncated` counts); pass `expand` to return them uncapped. |
 | `kanban_create` | `POST /tasks` | write | File a new task into the Triage column. |
 | `kanban_comment` | `POST /tasks/{task_id}/comments` | write | Append a durable comment to a task's thread (questions, findings, rationale). |
 | `kanban_unblock` | `PATCH /tasks/{task_id}` | write | Unblock a blocked (or scheduled) task. |
@@ -62,7 +62,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 
 | Tool | Hermes route | Kind | What it does |
 | --- | --- | --- | --- |
-| `kanban_create_task` | `POST /tasks` | write | Create a task with every option Hermes supports (assignee, parents, workspace, model overrides, ...). |
+| `kanban_create_task` | `POST /tasks` | write | Create a task with every option Hermes supports (assignee, parents, workspace, model overrides, `completion_contract`, `initial_status`, `max_retries`, `branch_name`). The last four need a Hermes whose `CreateTaskBody` accepts them; older builds drop them and the task stays local-only. |
 | `kanban_edit` | `PATCH /tasks/{task_id}` | write | Edit a task's content and settings (title, body, priority, model/reasoning overrides). |
 | `kanban_assign` | `POST /tasks/{task_id}/reassign` | write | Assign (or unassign) a task's profile. |
 | `kanban_delete` | `DELETE /tasks/{task_id}` | **destructive** | Permanently delete a task (no undo). |
@@ -79,7 +79,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_move` | `PATCH /tasks/{task_id}` | write | Move an open task between triage, todo and ready (e.g. |
 | `kanban_reopen` | `PATCH /tasks/{task_id}` | **destructive** | Reopen finished (done or archived) work. |
 | `kanban_archive` | `PATCH /tasks/{task_id}` | **destructive** | Archive a task (hidden from the board, kept in history). |
-| `kanban_bulk_update` | `POST /tasks/bulk` | **destructive** | Apply one change to many tasks; returns a per-id ok/error list. |
+| `kanban_bulk_update` | `POST /tasks/bulk` | **destructive** | Apply one change to many tasks; returns a per-id ok/error list (not atomic — a failed id does not abort its siblings). With `HERMES_KANBAN_BULK_STRICT`, operations whose per-verb tool is disabled are rejected instead of bypassing it. |
 
 #### Dependencies
 
@@ -110,7 +110,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_workflow` | `GET /workflow` | read-only | The board workflow: columns in order and which manual moves are allowed. |
 | `kanban_config` | `GET /config` | read-only | Kanban dashboard preferences (default tenant, lane-by-profile, archived default, markdown). |
 | `kanban_model_options` | `GET /model-options` | read-only | Providers and models valid for model_override. |
-| `kanban_projects` | `GET /projects` | read-only | Projects a board can be scoped to (id, slug, name, primary path). |
+| `kanban_projects` | `GET /projects` | read-only | Projects a board can be scoped to (id, slug, name, primary path). `all_agents=true` returns every agent's projects (id, name, owner profile). |
 
 #### Auxiliary-LLM helpers (slow)
 
@@ -172,6 +172,11 @@ can stop a worker or reverse an outcome.
 
 A small race remains: the status could change between the read and the PATCH.
 
+`kanban_bulk_update` bypasses these guards by design (it can complete, reopen, reclaim or
+archive many tasks at once). Set `HERMES_KANBAN_BULK_STRICT=true` (or `--bulk-strict`) to make
+it reject any operation whose per-verb tool is disabled — the per-verb guards then apply to
+bulk too. Default off preserves the documented bypass.
+
 `kanban_create` always files into Triage and has no assignee argument, so you can enable it
 without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
 lands in `ready` and can be picked up by a worker immediately.
@@ -188,6 +193,7 @@ lands in `ready` and can be picked up by a worker immediately.
 | `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
 | `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
 | `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
+| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tool is disabled. |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
 | `MCP_PORT`          | `--port`        | `8000`        | Port for the HTTP transports. The MCP endpoint path is `/mcp`. |

@@ -122,3 +122,20 @@ async def test_real_404_detail(real):
     client, _ = real
     err, text = await call(client, "kanban_show", {"task_id": "t_does_not_exist"})
     assert err and "404" in text and "not found" in text
+
+
+async def test_create_task_contract_fields_persist(real):
+    """MCP kanban_create_task pass-through of the CreateTaskBody gap fields. Skips (not fails)
+    on a Hermes build without the dashboard fix: the fields are then dropped and the task
+    stays local-only, which is exactly the old behavior."""
+    from tests.conftest import call
+    client, http = real
+    err, out = await call(client, "kanban_create_task", {
+        "title": "contract-fields", "completion_contract": "owner/repo",
+        "initial_status": "blocked", "max_retries": 1})
+    assert not err, out
+    task = (await http.get_task(out["task_id"]))["task"]
+    if task.get("completion_contract") != "owner/repo":
+        pytest.skip("Hermes build lacks the CreateTaskBody gap fix (completion_contract dropped)")
+    assert task["status"] == "blocked"
+    assert task["max_retries"] == 1

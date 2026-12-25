@@ -30,6 +30,9 @@ class FakeHermes:
         self.tasks: dict[str, dict[str, Any]] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
+        self.runs: dict[str, list[dict[str, Any]]] = {}
+        self.child_results: dict[str, list[dict[str, Any]]] = {}
+        self.link_tasks: dict[str, list[dict[str, Any]]] = {}
         self.open_parents: set[str] = set()  # task ids whose parents are not done
         self.requests: list[httpx.Request] = []
         self.create_warning: Optional[str] = None
@@ -161,14 +164,19 @@ class FakeHermes:
     def _show(self, tid: str) -> httpx.Response:
         return httpx.Response(200, json={
             "task": self.tasks[tid], "comments": self.comments[tid], "events": self.events[tid],
-            "attachments": [], "links": {"parents": [], "children": []}, "link_tasks": [],
-            "child_results": [], "runs": []})
+            "attachments": [], "links": {"parents": [], "children": []},
+            "link_tasks": self.link_tasks.get(tid, []),
+            "child_results": self.child_results.get(tid, []),
+            "runs": self.runs.get(tid, [])})
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:
         if not (body.get("title") or "").strip():
             return httpx.Response(400, json={"detail": "title is required"})
         status = "triage" if body.get("triage") else ("ready" if body.get("assignee") else "todo")
-        fields = {k: body[k] for k in ("body", "priority", "tenant", "idempotency_key", "assignee") if k in body}
+        if body.get("initial_status") == "blocked" and not body.get("triage"):
+            status = "blocked"  # kanban_db parks it for human ops
+        fields = {k: body[k] for k in ("body", "priority", "tenant", "idempotency_key", "assignee",
+                                       "completion_contract", "max_retries", "branch_name") if k in body}
         tid = self.add(body["title"], status=status, created_by="hermes-kanban-mcp", **fields)
         out: dict[str, Any] = {"task": self.tasks[tid]}
         if self.create_warning:

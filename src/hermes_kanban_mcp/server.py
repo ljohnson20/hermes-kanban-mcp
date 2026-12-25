@@ -39,6 +39,10 @@ Severity = Literal["warning", "error", "critical"]
 LIST_DEFAULT_LIMIT = 50
 LIST_MAX_LIMIT = 200
 SHOW_MAX_EVENTS = 50
+# Compact-by-default caps for the show payload's bulky sections (comments, runs, child
+# results, linked tasks). Opt-in `expand` returns a section uncapped. Mirrors SHOW_MAX_EVENTS.
+SHOW_MAX_SECTION = 50
+SHOW_EXPANDABLE = ("comments", "runs", "child_results", "link_tasks")
 ATTACHMENT_DEFAULT_MAX_BYTES = 1_000_000
 ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 DEFAULT_LLM_TIMEOUT = 180.0
@@ -74,6 +78,50 @@ BoardArg = Annotated[Optional[str], Field(
     description="Kanban board slug. Omit to use the server's configured default board "
                 "(HERMES_BOARD) or, failing that, Hermes' active board.")]
 TaskId = Annotated[str, Field(description="Task id (use kanban_list to discover ids).")]
+
+
+# Bulk-operation policy: which per-verb tools each bulk field duplicates. In strict mode
+# (HERMES_KANBAN_BULK_STRICT) a bulk call is rejected when none of the mapped tools is enabled.
+# `ready` is special: from review it reopens (kanban_reopen_review), from running it reclaims
+# (kanban_reclaim), otherwise it moves (kanban_move) — any one of them satisfies the check.
+_BULK_STATUS_TOOLS: dict[str, tuple[str, ...]] = {
+    "done": ("kanban_complete",),
+    "review": ("kanban_request_review",),
+    "blocked": ("kanban_block",),
+    "scheduled": ("kanban_schedule",),
+    "triage": ("kanban_move",),
+    "todo": ("kanban_move",),
+    "ready": ("kanban_move", "kanban_reopen_review", "kanban_reclaim"),
+}
+_BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
+    "archive": ("kanban_archive",),
+    "assignee": ("kanban_assign",),
+    "reclaim_first": ("kanban_reclaim", "kanban_terminate_run"),
+    "priority": ("kanban_edit",),
+    "model_override": ("kanban_edit",),
+    "provider_override": ("kanban_edit",),
+    "reasoning_effort": ("kanban_edit",),
+    "clear_model_override": ("kanban_edit",),
+    "clear_reasoning_effort": ("kanban_edit",),
+}
+
+
+def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[str]:
+    """Per-verb tools a bulk payload needs that are not in ``selected`` (strict mode)."""
+    chosen = set(selected)
+    violations: list[str] = []
+    status = payload.get("status")
+    if status:
+        allowed = _BULK_STATUS_TOOLS.get(str(status), ())
+        if not any(t in chosen for t in allowed):
+            violations.append(f"status={status!r} needs one of {', '.join(sorted(allowed))}")
+    for field, allowed in _BULK_FIELD_TOOLS.items():
+        value = payload.get(field)
+        if value is None or value is False:
+            continue
+        if not any(t in chosen for t in allowed):
+            violations.append(f"{field}={value!r} needs {', '.join(sorted(allowed))}")
+    return violations
 
 
 @dataclass(frozen=True)
@@ -135,11 +183,15 @@ def build_server(
     llm_timeout: float = DEFAULT_LLM_TIMEOUT,
     enabled: Optional[Iterable[str]] = None,
     disabled: Optional[Iterable[str]] = None,
+    bulk_strict: bool = False,
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
-    ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``."""
+    ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
+    ``bulk_strict`` makes kanban_bulk_update reject operations whose per-verb tool is disabled
+    (env HERMES_KANBAN_BULK_STRICT); default off keeps the documented bulk bypass."""
     mcp = MCPServer("hermes-kanban", instructions=INSTRUCTIONS, version=__version__)
     reg = _Registry()
+    selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
 
     def tool(*routes: tuple[str, str], read_only: bool = False, destructive: bool = False,
              idempotent: bool = False, llm: bool = False) -> Callable:
@@ -189,6 +241,12 @@ def build_server(
         tenant: Annotated[Optional[str], Field(description="Only tasks in this tenant/project namespace.")] = None,
         include_archived: Annotated[bool, Field(description="Include archived tasks.")] = False,
         limit: Annotated[int, Field(ge=1, le=LIST_MAX_LIMIT, description="Maximum rows to return.")] = LIST_DEFAULT_LIMIT,
+        skip: Annotated[int, Field(ge=0, description="Client-side offset into the filtered rows "
+                                                     "(page through large boards; the board snapshot "
+                                                     "is fetched whole — see docs/PAGINATION.md).")] = 0,
+        search: Annotated[Optional[str], Field(
+            description="Client-side case-insensitive substring filter on task titles (Hermes' "
+                        "/board has no server-side search).")] = None,
         workflow_template_id: Annotated[Optional[str], Field(
             description="Only tasks using this workflow template id.")] = None,
         current_step_key: Annotated[Optional[str], Field(
@@ -197,12 +255,14 @@ def build_server(
     ) -> dict[str, Any]:
         """List Kanban task summaries (id, title, status, assignee, priority, link/comment counts) so you
         can discover task ids. Rows come back in board column order (triage → done); within a queue
-        column, in dispatch order. Bounded by `limit`, with truncation metadata."""
+        column, in dispatch order. Bounded by `limit`, with truncation metadata; `skip`/`search`
+        filter client-side."""
         params: dict[str, Any] = {"tenant": tenant, "workflow_template_id": workflow_template_id,
                                   "current_step_key": current_step_key}
         if include_archived or status == "archived":
             params["include_archived"] = "true"
         data = await api("GET", "/board", board=board, params=params)
+        needle = (search or "").strip().lower()
         rows: list[dict[str, Any]] = []
         for column in data.get("columns", []):
             col = column.get("name")
@@ -211,12 +271,15 @@ def build_server(
             for task in column.get("tasks", []):
                 if assignee and task.get("assignee") != assignee:
                     continue
+                if needle and needle not in (task.get("title") or "").lower():
+                    continue
                 row = _compact(task)
                 row["status"] = task.get("status") or col
                 rows.append(row)
         total = len(rows)
-        return {"tasks": rows[:limit], "returned": min(total, limit), "total_matching": total,
-                "truncated": total > limit, "limit": limit}
+        page = rows[skip:skip + limit]
+        return {"tasks": page, "returned": len(page), "total_matching": total,
+                "truncated": total > skip + len(page), "limit": limit, "skip": skip}
 
     @tool(("GET", "/tasks/{task_id}"), read_only=True)
     async def kanban_show(
@@ -226,10 +289,15 @@ def build_server(
             description="With run_state_name: filter runs by their 'status' or 'outcome' column.")] = None,
         run_state_name: Annotated[Optional[str], Field(
             description="With run_state_type: exact value to match, e.g. 'reclaimed'.")] = None,
+        expand: Annotated[Optional[list[Literal["comments", "runs", "child_results", "link_tasks"]]], Field(
+            description="Sections to return uncapped. By default comments, runs, child_results and "
+                        "link_tasks are capped at 50 items (most recent kept) with a "
+                        "<section>_truncated count, keeping the response small for agents.")] = None,
         board: BoardArg = None,
     ) -> dict[str, Any]:
-        """Read a task's full state: title, body, status, assignee, latest summary, comments,
-        recent events, attachments, runs (attempts), parent/child links and child results."""
+        """Read a task's state: title, body, status, assignee, latest summary, comments,
+        recent events, attachments, runs (attempts), parent/child links and child results.
+        Bulky sections are compact by default (see `expand`)."""
         if (run_state_type is None) != (run_state_name is None):
             raise ToolError("run_state_type and run_state_name must be passed together")
         data = await api("GET", f"/tasks/{seg(task_id, 'task_id')}", board=board,
@@ -241,6 +309,13 @@ def build_server(
         data["events"] = events[-SHOW_MAX_EVENTS:]
         if dropped:
             data["events_truncated"] = dropped
+        for section in SHOW_EXPANDABLE:
+            items = data.get(section)
+            if not isinstance(items, list) or section in (expand or ()):
+                continue
+            if len(items) > SHOW_MAX_SECTION:
+                data[section] = items[-SHOW_MAX_SECTION:]  # keep the most recent entries
+                data[f"{section}_truncated"] = len(items) - SHOW_MAX_SECTION
         return data
 
     @tool(("POST", "/tasks"))
@@ -335,12 +410,28 @@ def build_server(
         project_id: Annotated[Optional[str], Field(description="Project id; omit to inherit the board's.")] = None,
         idempotency_key: Annotated[Optional[str], Field(
             description="Returns the existing task's id instead of creating a duplicate.")] = None,
+        completion_contract: Annotated[Optional[str], Field(
+            description="Publication gate for the task: 'local-only' (default when omitted), an "
+                        "'OWNER/REPO', or an exact GitHub PR URL. Requires a Hermes whose dashboard "
+                        "CreateTaskBody accepts it; older Hermes ignores the field and the task stays "
+                        "local-only.")] = None,
+        initial_status: Annotated[Optional[Literal["running", "blocked"]], Field(
+            description="Park the new task at creation instead of the derived status: 'blocked' waits "
+                        "for human ops, 'running' claims immediately. Older Hermes ignores the field.")] = None,
+        max_retries: Annotated[Optional[int], Field(
+            ge=0, description="Failure budget before the task blocks (Hermes default applies when "
+                              "omitted). Older Hermes ignores the field.")] = None,
+        branch_name: Annotated[Optional[str], Field(
+            description="Git branch for a 'worktree' workspace (only valid with workspace_kind="
+                        "'worktree'). Older Hermes ignores the field.")] = None,
         board: BoardArg = None,
     ) -> dict[str, Any]:
         """Create a task with every option Hermes supports (assignee, parents, workspace, model
         overrides, ...). For a safe 'just file it' create, use kanban_create."""
         if not title.strip():
             raise ToolError("title cannot be empty")
+        if branch_name is not None and workspace_kind != "worktree":
+            raise ToolError("branch_name is only valid with workspace_kind='worktree'")
         payload = _drop_none({
             "title": title.strip(), "body": body, "assignee": assignee, "triage": triage,
             "parents": parents, "priority": int(priority), "tenant": tenant,
@@ -348,7 +439,9 @@ def build_server(
             "max_runtime_seconds": max_runtime_seconds, "goal_mode": goal_mode,
             "goal_max_turns": goal_max_turns, "model_override": model_override,
             "provider_override": provider_override, "reasoning_effort": reasoning_effort,
-            "project_id": project_id, "idempotency_key": idempotency_key})
+            "project_id": project_id, "idempotency_key": idempotency_key,
+            "completion_contract": completion_contract, "initial_status": initial_status,
+            "max_retries": max_retries, "branch_name": branch_name})
         data = await api("POST", "/tasks", board=board, json=payload)
         task = data.get("task") or {}
         out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"), "task": task}
@@ -531,7 +624,10 @@ def build_server(
         board: BoardArg = None,
     ) -> dict[str, Any]:
         """Apply one change to many tasks; returns a per-id ok/error list. POWERFUL: it can complete,
-        reopen, reclaim or archive many tasks at once and bypasses the per-verb tools' guards."""
+        reopen, reclaim or archive many tasks at once and bypasses the per-verb tools' guards.
+        Not atomic: Hermes iterates the ids independently, so a failed id does not abort its
+        siblings. With HERMES_KANBAN_BULK_STRICT, operations whose per-verb tool is disabled are
+        rejected up front instead."""
         payload = _drop_none({
             "ids": ids, "status": status, "assignee": assignee, "priority": priority, "result": result,
             "summary": summary, "metadata": metadata, "model_override": model_override,
@@ -543,6 +639,11 @@ def build_server(
                 payload[flag] = True
         if len(payload) == 1:
             raise ToolError("nothing to change: pass at least one field besides ids")
+        if bulk_strict:
+            violations = _bulk_policy_violations(payload, selected_holder)
+            if violations:
+                raise ToolError("bulk strict mode: " + "; ".join(violations)
+                                + " — enable the per-verb tools or unset HERMES_KANBAN_BULK_STRICT")
         return await api("POST", "/tasks/bulk", board=board, json=payload)
 
     # ===================================================================================
@@ -669,9 +770,14 @@ def build_server(
         return await api("GET", "/model-options", scoped=False)
 
     @tool(("GET", "/projects"), read_only=True)
-    async def kanban_projects() -> dict[str, Any]:
+    async def kanban_projects(
+        all_agents: Annotated[bool, Field(
+            description="Return every agent's projects (each tagged with its owner profile, id/name "
+                        "only) instead of the active agent's (id, slug, name, primary path).")] = False,
+    ) -> dict[str, Any]:
         """Projects a board can be scoped to (id, slug, name, primary path)."""
-        return await api("GET", "/projects", scoped=False)
+        return await api("GET", "/projects", scoped=False,
+                         params={"all_agents": "true"} if all_agents else None)
 
     # ===================================================================================
     # Auxiliary-LLM helpers (slow: these get the longer HERMES_LLM_TIMEOUT)
@@ -848,6 +954,7 @@ def build_server(
     # ===================================================================================
 
     selected = select_tools(reg.specs, enabled, disabled)
+    selected_holder.update(selected)
     for name in list(reg.specs):
         if name not in selected:
             mcp.remove_tool(name)
@@ -892,6 +999,12 @@ def select_tools(specs: dict[str, ToolSpec], enabled: Optional[Iterable[str]],
 
 def _split(value: Optional[str]) -> list[str]:
     return [t for t in (value or "").replace(";", ",").split(",") if t.strip()]
+
+
+def _env_bool(value: Optional[str], default: bool = False) -> bool:
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 # --- attachment helpers -----------------------------------------------------------------
@@ -945,6 +1058,10 @@ def main(argv: Optional[list[str]] = None) -> None:
                         "(env HERMES_KANBAN_TOOLS; default all)")
     p.add_argument("--exclude-tools", default=env.get("HERMES_KANBAN_EXCLUDE_TOOLS"),
                    help="Comma-separated denylist, same syntax (env HERMES_KANBAN_EXCLUDE_TOOLS)")
+    p.add_argument("--bulk-strict", action=argparse.BooleanOptionalAction,
+                   default=_env_bool(env.get("HERMES_KANBAN_BULK_STRICT")),
+                   help="Reject kanban_bulk_update operations whose per-verb tool is disabled "
+                        "(env HERMES_KANBAN_BULK_STRICT; default off keeps the documented bypass)")
     p.add_argument("--transport", choices=["stdio", "streamable-http", "sse"],
                    default=env.get("MCP_TRANSPORT", "stdio"), help="MCP transport (env MCP_TRANSPORT)")
     p.add_argument("--host", default=env.get("MCP_HOST", "127.0.0.1"),
@@ -960,7 +1077,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                           default_board=args.board, timeout=args.timeout)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
-                              enabled=_split(args.tools), disabled=_split(args.exclude_tools))
+                              enabled=_split(args.tools), disabled=_split(args.exclude_tools),
+                              bulk_strict=args.bulk_strict)
     except ValueError as exc:
         p.error(str(exc))
     print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
