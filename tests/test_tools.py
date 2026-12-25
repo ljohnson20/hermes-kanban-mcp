@@ -18,7 +18,7 @@ pytestmark = pytest.mark.anyio
 async def test_core_tools_present_and_every_tool_annotated(mcp_client):
     tools = (await mcp_client.list_tools()).tools
     names = {t.name for t in tools}
-    assert CORE <= names and len(names) == 47
+    assert CORE <= names and len(names) == 49
     for t in tools:
         a = t.annotations
         assert a is not None and a.read_only_hint is not None and a.destructive_hint is not None, t.name
