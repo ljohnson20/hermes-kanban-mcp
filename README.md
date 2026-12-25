@@ -424,14 +424,14 @@ MCPHub, which enforces bearer auth on `/mcp`.
 ### Option D: run the prebuilt image from GHCR (no build of your own)
 
 Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
-`ghcr.io/clsferguson/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
+`ghcr.io/ljohnson20/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
 releases. Pull it and run it next to MCPHub:
 
 ```sh
-docker pull ghcr.io/clsferguson/hermes-kanban-mcp:latest
+docker pull ghcr.io/ljohnson20/hermes-kanban-mcp:latest
 docker run -d --name hermes-kanban-mcp -p 8000:8000 \
   -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... \
-  ghcr.io/clsferguson/hermes-kanban-mcp:latest
+  ghcr.io/ljohnson20/hermes-kanban-mcp:latest
 ```
 
 The image already sets `MCP_TRANSPORT=streamable-http`, `MCP_HOST=0.0.0.0` and
