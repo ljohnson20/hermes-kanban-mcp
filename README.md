@@ -326,7 +326,7 @@ and `HERMES_TOKEN` exported).
 MCPHub supports two kinds of server. A *stdio* server is a `command` plus `args` that MCPHub
 spawns itself, the way you've used `npx`/`uvx`. A *remote* server is one MCPHub reaches by URL
 (`type: streamable-http`). The official `samanhappy/mcphub` image already includes `uv`/`uvx`,
-Python and git. Pick one of the three options below.
+Python and git. Pick one of the four options below.
 
 ### Option A: `uvx` straight from a git repo (closest to what you already do)
 
@@ -420,6 +420,24 @@ process.
 reach port 8000 can use every enabled tool, including destructive ones. Keep it on a ClusterIP Service (or a
 private Docker network), don't expose it through an ingress, and let agents connect through
 MCPHub, which enforces bearer auth on `/mcp`.
+
+### Option D: run the prebuilt image from GHCR (no build of your own)
+
+Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
+`ghcr.io/clsferguson/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
+releases. Pull it and run it next to MCPHub:
+
+```sh
+docker pull ghcr.io/clsferguson/hermes-kanban-mcp:latest
+docker run -d --name hermes-kanban-mcp -p 8000:8000 \
+  -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... \
+  ghcr.io/clsferguson/hermes-kanban-mcp:latest
+```
+
+The image already sets `MCP_TRANSPORT=streamable-http`, `MCP_HOST=0.0.0.0` and
+`MCP_PORT=8000`, so no extra transport flags are needed. Pin a version tag instead of
+`:latest` for reproducible upgrades. Then register it in MCPHub exactly as in Option C;
+the security note above applies here too.
 
 ### Connecting agents
 
