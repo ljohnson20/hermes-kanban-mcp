@@ -1,0 +1,79 @@
+name: CI
+
+# Build and test on every push to main and every pull request.
+# GitHub-hosted runners only; no secrets, nothing published.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: Test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Run test suite
+        run: uv run pytest -v
+
+  docker:
+    name: Docker image build + MCP smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Multi-arch build proves both platforms compile; nothing is pushed.
+      - name: Build image for linux/amd64 and linux/arm64 (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: hermes-kanban-mcp:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Load the amd64 variant into the daemon for the runtime smoke test.
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: hermes-kanban-mcp:smoke
+          cache-from: type=gha
+
+      - name: MCP initialize + tools/list smoke
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name mcp-smoke -p 127.0.0.1:8000:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            hermes-kanban-mcp:smoke
+          trap 'docker rm -f mcp-smoke >/dev/null 2>&1 || true' EXIT
+          deadline=$((SECONDS + 60))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8000/mcp; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs mcp-smoke || true
+              exit 1
+            fi
+            sleep 2
+          done
