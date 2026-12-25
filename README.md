@@ -43,6 +43,32 @@ completion. There are three places to switch tools off:
 `kanban_bulk_update` can set any status on many tasks at once, which gets around per-verb
 toggles. Only enable it for agents you'd also trust with `kanban_complete` and `kanban_archive`.
 
+## Discovery mode (optional)
+
+`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 47-tool surface to two meta
+tools, for clients that struggle with a large tool list:
+
+- `kanban_discover(query, category)` — searches the tool catalog: names, descriptions, input
+  schemas and annotation hints. An empty query returns a per-category index; results are
+  capped (`total_matching`/`truncated` report what was cut). It never touches the board.
+- `kanban_call(tool, args)` — runs a catalogued tool. Args are validated against that tool's
+  own schema before dispatch — the same handler and validation as typed mode. Unknown names
+  return close matches, and `kanban_call` cannot call itself.
+
+The full typed surface stays the compatibility default; nothing changes unless you opt in.
+`HERMES_KANBAN_TOOLS`/`HERMES_KANBAN_EXCLUDE_TOOLS` (names, globs, `@core`, `@readonly`,
+`@all`) apply to the catalog too: disabled tools are invisible to `kanban_discover` and
+rejected by `kanban_call`. Only an explicit deny removes a meta tool itself.
+
+One tightening applies in discovery mode: `kanban_call` enforces the bulk policy, so a
+`kanban_bulk_update` whose verbs map to disabled tools (e.g. `status=done` while
+`kanban_complete` is off) is refused with a `bulk_policy` error — the bulk path cannot bypass
+per-verb toggles. Typed `kanban_bulk_update` keeps its documented bypass.
+
+Meta annotations are conservative: `kanban_discover` is read-only and idempotent (catalog
+lookup only); `kanban_call` is non-read-only and potentially destructive, because it can run
+any catalogued tool.
+
 ## Tools
 
 "Kind" is the tool's MCP annotation. **destructive** tools decide outcomes, stop workers, or
@@ -188,6 +214,7 @@ lands in `ready` and can be picked up by a worker immediately.
 | `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
 | `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
 | `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
+| `HERMES_KANBAN_META_TOOLS` | `--meta-tools` / `--no-meta-tools` | off | Discovery mode: expose `kanban_discover` + `kanban_call` only (see above). |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
 | `MCP_PORT`          | `--port`        | `8000`        | Port for the HTTP transports. The MCP endpoint path is `/mcp`. |
@@ -263,6 +290,10 @@ status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers
   that carry Hermes' `detail`.
 - **Real transports:** the actual `hermes-kanban-mcp` entry point, run over stdio (with
   `HERMES_KANBAN_TOOLS=@core`) and streamable-http.
+- **Discovery mode:** the collapsed two-tool surface, catalog search/category bounding,
+  disabled-tool invisibility, the bulk-policy enforcement in `kanban_call`, typed/meta
+  equivalence, and the stdio/streamable-http meta handshakes (`tests/test_meta.py`,
+  `tests/test_transports.py`).
 
 **Route coverage.** `tests/test_coverage.py` scans the real router source for `@router.*`
 routes. It fails if a route has no tool and isn't listed in `EXCLUDED_ROUTES`, or if a tool

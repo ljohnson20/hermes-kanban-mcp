@@ -112,6 +112,78 @@ def test_missing_url_fails_fast():
     assert r.returncode != 0 and "HERMES_URL" in r.stderr
 
 
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+def test_meta_startup_handshake(live_fake):
+    """The env preset collapses the surface and announces it on stderr at startup."""
+    url, fake = live_fake
+    r = subprocess.run([ENTRY], input="", env={**os.environ, "HERMES_URL": url,
+                                               "HERMES_TOKEN": fake.token,
+                                               "HERMES_KANBAN_META_TOOLS": "true"},
+                       capture_output=True, text=True, timeout=30)
+    assert "meta-tool mode active" in r.stderr
+    assert "47 tools catalogued" in r.stderr
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+async def test_stdio_meta_entrypoint(live_fake):
+    url, fake = live_fake
+    params = StdioServerParameters(command=ENTRY, args=[], env={
+        **os.environ, "HERMES_URL": url, "HERMES_TOKEN": fake.token, "MCP_TRANSPORT": "stdio",
+        "HERMES_KANBAN_META_TOOLS": "true"})
+    async with Client(params) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert names == {"kanban_discover", "kanban_call"}
+        err, out = await call(client, "kanban_discover", {"query": "unblock"})
+        assert not err and any(t["name"] == "kanban_unblock" for t in out["tools"])
+        err, out = await call(client, "kanban_call",
+                              {"tool": "kanban_unblock", "args": {"task_id": "t_seed"}})
+        assert not err and out["status"] == "ready"
+    assert fake.tasks["t_seed"]["status"] == "ready"
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+async def test_meta_flag_overrides_env(live_fake):
+    """--no-meta-tools wins over HERMES_KANBAN_META_TOOLS=true (BooleanOptionalAction)."""
+    url, fake = live_fake
+    params = StdioServerParameters(command=ENTRY, args=["--no-meta-tools"], env={
+        **os.environ, "HERMES_URL": url, "HERMES_TOKEN": fake.token, "MCP_TRANSPORT": "stdio",
+        "HERMES_KANBAN_META_TOOLS": "true"})
+    async with Client(params) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert len(names) == 47 and "kanban_discover" not in names
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
+async def test_streamable_http_meta_entrypoint(live_fake):
+    url, fake = live_fake
+    port = _free_port()
+    proc = subprocess.Popen(
+        [ENTRY, "--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port),
+         "--meta-tools"],
+        env={**os.environ, "HERMES_URL": url, "HERMES_TOKEN": fake.token},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    pytest.fail(proc.stderr.read().decode())
+                time.sleep(0.1)
+        async with Client(f"http://127.0.0.1:{port}/mcp") as client:
+            names = {t.name for t in (await client.list_tools()).tools}
+            assert names == {"kanban_discover", "kanban_call"}
+            err, out = await call(client, "kanban_call",
+                                  {"tool": "kanban_create", "args": {"title": "via meta http"}})
+            assert not err and out["status"] == "triage"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert any(t["title"] == "via meta http" for t in fake.tasks.values())
+
+
 DOCKER_IMAGE = os.environ.get("HERMES_KANBAN_MCP_DOCKER_IMAGE")
 
 
