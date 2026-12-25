@@ -247,6 +247,19 @@ docker build -t hermes-kanban-mcp:test .
 HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 ```
 
+### Continuous integration
+
+GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA:
+
+- **CI** (push to `main`, pull requests): runs the pytest suite in a frozen `uv`
+  environment, builds the Docker image for `linux/amd64` and `linux/arm64` without
+  pushing, and runs an MCP `initialize`/`tools/list` smoke test (`scripts/ci_mcp_smoke.py`,
+  standard library only) against the built image. No secrets are required.
+- **Release** (push a `v*` tag): logs in to GHCR with the workflow token and publishes
+  `ghcr.io/<owner>/<repo>:<version>` — plus `:latest` for stable tags without a `-`
+  prerelease suffix — for both architectures, then smokes the published image.
+  Permissions are scoped to `contents: read` and `packages: write`.
+
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
 
@@ -313,7 +326,7 @@ and `HERMES_TOKEN` exported).
 MCPHub supports two kinds of server. A *stdio* server is a `command` plus `args` that MCPHub
 spawns itself, the way you've used `npx`/`uvx`. A *remote* server is one MCPHub reaches by URL
 (`type: streamable-http`). The official `samanhappy/mcphub` image already includes `uv`/`uvx`,
-Python and git. Pick one of the three options below.
+Python and git. Pick one of the four options below.
 
 ### Option A: `uvx` straight from a git repo (closest to what you already do)
 
@@ -407,6 +420,24 @@ process.
 reach port 8000 can use every enabled tool, including destructive ones. Keep it on a ClusterIP Service (or a
 private Docker network), don't expose it through an ingress, and let agents connect through
 MCPHub, which enforces bearer auth on `/mcp`.
+
+### Option D: run the prebuilt image from GHCR (no build of your own)
+
+Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
+`ghcr.io/ljohnson20/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
+releases. Pull it and run it next to MCPHub:
+
+```sh
+docker pull ghcr.io/ljohnson20/hermes-kanban-mcp:latest
+docker run -d --name hermes-kanban-mcp -p 8000:8000 \
+  -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... \
+  ghcr.io/ljohnson20/hermes-kanban-mcp:latest
+```
+
+The image already sets `MCP_TRANSPORT=streamable-http`, `MCP_HOST=0.0.0.0` and
+`MCP_PORT=8000`, so no extra transport flags are needed. Pin a version tag instead of
+`:latest` for reproducible upgrades. Then register it in MCPHub exactly as in Option C;
+the security note above applies here too.
 
 ### Connecting agents
 
