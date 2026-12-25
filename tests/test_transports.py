@@ -58,7 +58,7 @@ def live_fake():
         def log_message(self, *a):
             pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv = ThreadingHTTPServer(("0.0.0.0", 0), Handler)  # 0.0.0.0 so container tests can reach it via host-gateway
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}", fake
     srv.shutdown()
